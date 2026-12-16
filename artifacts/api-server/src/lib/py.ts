@@ -7,5 +7,7 @@
  * Set PYTHON_BIN to the venv interpreter on Windows.
  */
 export function pythonBin(): string {
-  return process.env.PYTHON_BIN || "python3";
+  if (process.env.PYTHON_BIN) return process.env.PYTHON_BIN;
+  // Windows' bare `python3` is the Microsoft Store shim, not our venv.
+  return process.platform === "win32" ? "python" : "python3";
 }

@@ -36,7 +36,9 @@ CACHE_FILE = os.path.join(os.path.dirname(__file__), ".product_cache.json")
 # code that no longer exists (this hid the source_category_path fix completely).
 # v5: products cached before mrp_details.mrp was read carry mrp=None, and a
 # re-scrape would serve those stale entries instead of the real MRP.
-CACHE_VERSION = "v5-mrp"
+# v6: earlier versions cached title-only "success" shells (no price, no
+# images, no specs) when the page parsed but the product payload did not.
+CACHE_VERSION = "v6-no-empty"
 _cache = {}  # url_hash -> product dict
 # The local scraper server is a ThreadingHTTPServer: several product scrapes run
 # at once (SCRAPE_CONCURRENCY) and each success mutates _cache and saves it.
@@ -621,6 +623,160 @@ def extract_products(html: str, store_url: str) -> dict:
     }
 
 
+# ── Meesho Scraper 1.1 fast path ────────────────────────────────────────────
+# The browser path costs ~5-10s per product. The PDP's __NEXT_DATA__ is identical
+# when fetched with curl_cffi + the Akamai cookies from a warm local Chrome, which
+# is ~0.1s. Playwright stays as the fallback when cookies/CDP are unavailable.
+COOKIE_CDP = os.environ.get("MEESHO_COOKIE_CDP", "http://localhost:9222")
+COOKIE_CDPS = list(dict.fromkeys([COOKIE_CDP, "http://localhost:9222", EXTRACT_CDP_URL,
+                                  SCRAPE_CDP_URL, "http://localhost:9225"]))
+FAST_HEADERS = {
+    "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "accept-language": "en-IN,en;q=0.9",
+    "referer": "https://www.meesho.com/",
+    "sec-fetch-site": "same-origin",
+    "sec-fetch-mode": "navigate",
+    "sec-fetch-dest": "document",
+    "upgrade-insecure-requests": "1",
+}
+_fast_cookie_lock = threading.Lock()
+_fast_cookies: list = []
+_fast_epoch = 0
+_fast_last_solve = 0.0
+_fast_tls = threading.local()
+
+
+def _env_meesho_cookies() -> list:
+    """Parse MEESHO_COOKIES (Cookie-header string or JSON) into browser cookies."""
+    raw = os.environ.get("MEESHO_COOKIES", "").strip()
+    if not raw:
+        return []
+    out = []
+    try:
+        data = json.loads(raw)
+        items = data.items() if isinstance(data, dict) else [
+            (c.get("name"), c.get("value")) for c in data if isinstance(c, dict)
+        ]
+        for name, value in items:
+            if name and value is not None:
+                out.append({"name": str(name), "value": str(value),
+                            "domain": ".meesho.com", "path": "/"})
+        if out:
+            return out
+    except Exception:
+        pass
+    for part in raw.split(";"):
+        part = part.strip()
+        if "=" not in part:
+            continue
+        name, value = part.split("=", 1)
+        if name.strip():
+            out.append({"name": name.strip(), "value": value.strip(),
+                        "domain": ".meesho.com", "path": "/"})
+    return out
+
+
+def _load_fast_cookies(solve: bool = False) -> bool:
+    """Pull meesho.com cookies from a local Chrome; optionally solve a challenge."""
+    global _fast_cookies, _fast_epoch, _fast_last_solve
+    if solve and os.environ.get("MEESHO_COOKIE_READ_ONLY") == "1":
+        solve = False  # never open a tab on a shared/remote Chrome
+    from playwright.sync_api import sync_playwright
+    with _fast_cookie_lock:
+        if solve and time.time() - _fast_last_solve < 10:
+            solve = False  # another thread just minted a fresh session
+        for cdp in COOKIE_CDPS:
+            try:
+                with sync_playwright() as pw:
+                    browser = pw.chromium.connect_over_cdp(cdp)
+                    ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+                    env_cookies = _env_meesho_cookies()
+                    if env_cookies:
+                        try:
+                            ctx.add_cookies(env_cookies)
+                        except Exception:
+                            pass
+                    if solve:
+                        page = ctx.new_page()
+                        try:
+                            cdp = ctx.new_cdp_session(page)
+                            for cookie in [c for c in ctx.cookies()
+                                           if "meesho" in (c.get("domain") or "")]:
+                                try:
+                                    cdp.send("Network.deleteCookies", {
+                                        "name": cookie["name"],
+                                        "domain": cookie["domain"],
+                                        "path": cookie.get("path", "/"),
+                                    })
+                                except Exception:
+                                    pass
+                            if env_cookies:
+                                ctx.add_cookies(env_cookies)
+                            # A stale/flagged _abck cannot be fixed by waiting on a
+                            # product page. Clear the Meesho cookies, re-seed the
+                            # login session, let the homepage mint a fresh Akamai
+                            # session, then verify on a product page.
+                            page.goto("https://www.meesho.com/",
+                                      wait_until="domcontentloaded", timeout=45000)
+                            page.wait_for_timeout(2500)
+                            page.goto("https://www.meesho.com/x/p/8elcdo",
+                                      wait_until="domcontentloaded", timeout=45000)
+                            page.wait_for_timeout(2500)
+                        except Exception:
+                            pass
+                        finally:
+                            page.close()
+                    cookies = [c for c in ctx.cookies() if "meesho" in (c.get("domain") or "")]
+                if cookies:
+                    _fast_cookies = cookies
+                    _fast_epoch += 1
+                    if solve:
+                        _fast_last_solve = time.time()
+                    return True
+            except Exception:
+                continue
+        return False
+
+
+def _fast_session():
+    from curl_cffi import requests as curl_requests
+    session = getattr(_fast_tls, "session", None)
+    if session is None or getattr(_fast_tls, "epoch", -1) != _fast_epoch:
+        session = curl_requests.Session(impersonate="chrome")
+        for cookie in _fast_cookies:
+            try:
+                session.cookies.set(cookie["name"], cookie["value"],
+                                    domain=cookie.get("domain"), path=cookie.get("path", "/"))
+            except Exception:
+                pass
+        _fast_tls.session = session
+        _fast_tls.epoch = _fast_epoch
+    return session
+
+
+def _fast_fetch_html(url: str) -> str:
+    """Return the PDP HTML, '__GONE__' for HTTP 410, or '' to fall back."""
+    if not _fast_cookies and not _load_fast_cookies():
+        return ""
+    for attempt in range(3):
+        try:
+            resp = _fast_session().get(url, headers=FAST_HEADERS, timeout=25, allow_redirects=True)
+            status = resp.status_code
+            if status == 410:
+                return "__GONE__"
+            if status in (403, 429) or "sec-if-cpt-container" in resp.text:
+                if attempt == 0 and _load_fast_cookies(solve=True):
+                    continue
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            if status != 200 or _is_bot_page(resp.text):
+                return ""
+            return resp.text
+        except Exception:
+            time.sleep(1.0 * (attempt + 1))
+    return ""
+
+
 def scrape_product(url: str, html: str = "") -> dict:
     """Extract full product details from a Meesho product page HTML."""
     k = _cache_key(url)
@@ -629,6 +785,13 @@ def scrape_product(url: str, html: str = "") -> dict:
             return _cache[k]
     if not html:
         url = _normalize_url(url)
+        fast_html = _fast_fetch_html(url)
+        if fast_html == "__GONE__":
+            return _blocked("Meesho: listing is not live (HTTP 410)")
+        if fast_html:
+            return scrape_product(url, html=fast_html)
+        if os.environ.get("MEESHO_FAST_ONLY") == "1":
+            return _blocked("Meesho: fast fetch failed (read-only cookie mode)")
         html = _fetch_product_page(url)
     if not html:
         if _proxy_quota_exhausted():
@@ -667,6 +830,12 @@ def scrape_product(url: str, html: str = "") -> dict:
 
     name = product_data.get("name", "")
     description = product_data.get("description", "")
+    # A delisted/OOS listing still renders a PDP with the title but no price and no
+    # images (in_stock=false, valid=false). Reporting that as "success" produced
+    # empty rows that the L2 export could not ship.
+    if product_data.get("in_stock") is False or product_data.get("valid") is False:
+        return _blocked("Meesho: listing is not live (in_stock=false)")
+
     price = product_data.get("price", 0)
     # MRP lives in mrp_details.mrp - the figure behind the "price details" (i)
     # tooltip. original_price is NOT always published, which is why most Meesho
@@ -845,9 +1014,13 @@ def _fallback_scrape(html: str, url: str) -> dict:
         "url": url,
         "error": None,
     }
-    with _cache_lock:
-        _cache[_cache_key(url)] = result
-    _save_cache()
+    # Never memoise an empty shell: a title-only record (no price, no images, no
+    # specs) used to be cached as "success", so re-scraping the same URL returned
+    # nothing for ever and the L2 export put every row into review.
+    if result.get("price") or result.get("images") or result.get("specifications"):
+        with _cache_lock:
+            _cache[_cache_key(url)] = result
+        _save_cache()
     return result
 
 

@@ -365,11 +365,12 @@ async function walkStore(job: ScrapeJob, storeUrl: string): Promise<void> {
 
 const SCRAPE_MAX_ROUNDS = 3;
 
-// Meesho is the only platform that throttles, and it does so hard: at the shared
-// SCRAPE_CONCURRENCY (8) the block rate climbs until almost everything comes
-// back blocked (measured: success fell 73% -> 2% mid-run). 3 keeps the unproxied
-// Chrome fast while staying under Meesho's rate limit.
-const MEESHO_CONCURRENCY = Math.max(1, Number(process.env.MEESHO_SCRAPE_CONCURRENCY ?? 3) || 3);
+// Meesho Scraper 1.1: the local Python scraper now fetches PDPs with curl_cffi +
+// the warm Chrome's Akamai cookies (~0.2s/product) and only falls back to
+// Playwright if that fails. 6 concurrent requests matches the measured safe
+// rate for the fast path (24 fresh products in 4.9s, 100% success). If the
+// fallback Playwright path is in use, set MEESHO_SCRAPE_CONCURRENCY=3.
+const MEESHO_CONCURRENCY = Math.max(1, Number(process.env.MEESHO_SCRAPE_CONCURRENCY ?? 6) || 6);
 // Meesho's Akamai edge rate-limits by REQUEST RATE, and a flagged IP trips it
 // after only a handful of rapid requests. Measured on a flagged IP: 5/6 success
 // one-at-a-time with a 12s gap, versus 5/111 at concurrency 3 with no gap. Space

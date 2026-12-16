@@ -252,13 +252,18 @@ if (-not $env:LOCAL_SCRAPER_URL) { $env:LOCAL_SCRAPER_URL = "http://localhost:90
 if (-not $env:SCRAPE_CONCURRENCY) { $env:SCRAPE_CONCURRENCY = "8" }
 if (-not $env:SCRAPE_BATCH_DELAY_MS) { $env:SCRAPE_BATCH_DELAY_MS = "300" }
 
-# Meesho throttles by REQUEST RATE (Akamai), and once the IP is flagged it trips
-# after only a handful of rapid requests. Measured on the current flagged IP:
-# 5/6 success one-at-a-time with a 12s gap, versus 5/111 at concurrency 3 with no
-# gap. Run Meesho one product at a time with a gap between them; the retry rounds
-# then recover whatever still gets throttled.
-if (-not $env:MEESHO_SCRAPE_CONCURRENCY) { $env:MEESHO_SCRAPE_CONCURRENCY = "1" }
-if (-not $env:MEESHO_SCRAPE_DELAY_MS) { $env:MEESHO_SCRAPE_DELAY_MS = "8000" }
+# Meesho Scraper 1.1: PDPs are now fetched with curl_cffi + the DIRECT Chrome's
+# Akamai cookies (~0.2s/product) instead of Playwright. Measured safe rate: 6
+# concurrent, no inter-request gap (24 fresh products in 4.9s, 100% success).
+# The old 1-product/8s settings were for the fallback Playwright path; only set
+# those if you force the fallback (e.g. curl_cffi missing from the venv).
+if (-not $env:MEESHO_SCRAPE_CONCURRENCY) { $env:MEESHO_SCRAPE_CONCURRENCY = "6" }
+if (-not $env:MEESHO_SCRAPE_DELAY_MS) { $env:MEESHO_SCRAPE_DELAY_MS = "0" }
+# curl_cffi uses this host's own IP, so the cookies MUST come from a DIRECT Chrome
+# (9225 extraction). The Webshare-proxied 9223 cookies are bound to the proxy IP
+# and are rejected. On Windows chrome-extract.ps1 keeps 9225 logged in.
+if (-not $env:MEESHO_COOKIE_CDP) { $env:MEESHO_COOKIE_CDP = "http://localhost:$ChromeExtractPort" }
+if (-not $env:MEESHO_CDP) { $env:MEESHO_CDP = "http://localhost:$ChromeExtractPort" }
 
 # Price Mapper bulk mapping. Each product runs a Lens reverse search plus three
 # platform searches (the platform three now run in parallel in the searcher).
